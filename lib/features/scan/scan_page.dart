@@ -81,26 +81,18 @@ class _ScanPageState extends ConsumerState<ScanPage> {
   Future<void> _connectToDevice(BtDevice device) async {
     final btService = ref.read(btServiceProvider);
 
+    // Vérifier si l'appareil est déjà appairé
+    final isBonded = await btService.isDeviceBonded(device.address);
+    
     setState(() {
-      _statusMessage = 'Connexion à ${device.name}...';
+      if (!isBonded) {
+        _statusMessage = 'Appairage avec ${device.name}...\nAcceptez la demande sur les deux appareils';
+      } else {
+        _statusMessage = 'Connexion à ${device.name}...';
+      }
     });
 
-    // Tenter de bondir si pas encore fait
-    if (!device.bonded) {
-      final bonded = await btService.bondDevice(device.address);
-      if (!bonded) {
-        if (!mounted) return;
-        setState(() {
-          _statusMessage = null;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Échec de l\'appairage')),
-        );
-        return;
-      }
-    }
-
-    // Connexion
+    // La méthode connect gère automatiquement l'appairage si nécessaire
     final success = await btService.connect(device.address);
 
     if (!mounted) return;
@@ -128,7 +120,10 @@ class _ScanPageState extends ConsumerState<ScanPage> {
         _statusMessage = null;
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Échec de la connexion')),
+        const SnackBar(
+          content: Text('Échec de la connexion.\nVérifiez que l\'appairage a réussi.'),
+          duration: Duration(seconds: 4),
+        ),
       );
     }
   }
@@ -203,7 +198,12 @@ class _ScanPageState extends ConsumerState<ScanPage> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   ),
                   const SizedBox(width: 12),
-                  Text(_statusMessage!),
+                  Expanded(
+                    child: Text(
+                      _statusMessage!,
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                  ),
                 ],
               ),
             ),

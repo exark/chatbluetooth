@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:flutter/services.dart';
 import 'package:flutter_bluetooth_serial/flutter_bluetooth_serial.dart';
 import '../models/bt_device.dart';
 import '../models/chat_message.dart';
@@ -11,6 +12,13 @@ class BtSppService {
   static const String sppUuid = '00001101-0000-1000-8000-00805F9B34FB';
 
   final FlutterBluetoothSerial _bluetooth = FlutterBluetoothSerial.instance;
+  
+  // MethodChannel pour le serveur RFCOMM natif
+  static const _nativeChannel = MethodChannel('com.example.chatbluetooth/rfcomm_server');
+  
+  // Callback pour connexion client
+  final _serverClientConnectedController = StreamController<Map<String, String>>.broadcast();
+  Stream<Map<String, String>> get serverClientConnected => _serverClientConnectedController.stream;
 
   // Scan
   final _isScanning = StreamController<bool>.broadcast();
@@ -24,6 +32,7 @@ class BtSppService {
 
   // Serveur
   bool _isServerRunning = false;
+  bool _isServerMode = false; // true si on est en mode serveur natif
   StreamSubscription? _serverSubscription;
 
   // Messages
@@ -109,18 +118,38 @@ class BtSppService {
   /// Tente d'appairer avec un appareil
   Future<bool> bondDevice(String address) async {
     try {
-      return await _bluetooth.bondDeviceAtAddress(address) ?? false;
+      final bonded = await _bluetooth.bondDeviceAtAddress(address) ?? false;
+      if (bonded) {
+        // Attendre que l'appairage soit complètement terminé
+        print('Attente de 5 secondes pour finaliser l\'appairage...');
+        await Future.delayed(const Duration(seconds: 5));
+      }
+      return bonded;
     } catch (e) {
       print('Erreur bondDevice: $e');
       return false;
     }
   }
 
-  /// Connecte en mode client à un appareil
-  Future<bool> connect(String address) async {
+  /// Vérifie si un appareil est déjà appairé
+  Future<bool> isDeviceBonded(String address) async {
+    try {
+      final bondedDevices = await _bluetooth.getBondedDevices();
+      return bondedDevices.any((device) => device.address == address);
+    } catch (e) {
+      print('Erreur isDeviceBonded: $e');
+      return false;
+    }
+  }
+
+  /// Connecte en mode client à un appareil (sans appairage)
+  Future<bool> connectDirect(String address) async {
     try {
       // Ferme toute connexion existante
       await disconnect();
+
+      // Attendre un petit délai pour s'assurer que la déconnexion est complète
+      await Future.delayed(const Duration(milliseconds: 500));
 
       // Connexion SPP
       _connection = await BluetoothConnection.toAddress(address);
@@ -138,7 +167,94 @@ class BtSppService {
     }
   }
 
-  /// Démarre le serveur SPP
+  /// Connecte en mode client à un appareil (avec appairage si nécessaire)
+  Future<bool> connect(String address) async {
+    try {
+      // Vérifier si l'appareil est déjà appairé
+      final isBonded = await isDeviceBonded(address);
+      
+      if (!isBonded) {
+        print('Appareil non appairé, lancement de l\'appairage...');
+        final bondSuccess = await bondDevice(address);
+        if (!bondSuccess) {
+          print('Échec de l\'appairage');
+          return false;
+        }
+        print('Appairage réussi, attente avant connexion...');
+        // Attendre un peu plus longtemps après un nouvel appairage
+        await Future.delayed(const Duration(seconds: 3));
+      }
+
+      // Connexion directe
+      return await connectDirect(address);
+    } catch (e) {
+      print('Erreur connect: $e');
+      _connectionStateController.add(false);
+      return false;
+    }
+  }
+
+  /// Configure le listener pour les callbacks natifs du serveur
+  void _setupNativeServerCallbacks() {
+    _nativeChannel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'onClientConnected':
+          final args = call.arguments as Map;
+          final deviceName = args['name'] as String;
+          final deviceAddress = args['address'] as String;
+          
+          print('Client connecté : $deviceName ($deviceAddress)');
+          
+          // Activer le mode serveur pour utiliser la communication native
+          _isServerMode = true;
+          _connectionStateController.add(true);
+          
+          _serverClientConnectedController.add({
+            'name': deviceName,
+            'address': deviceAddress,
+          });
+          break;
+          
+        case 'onDataReceived':
+          final data = call.arguments as String;
+          print('Données reçues via serveur: $data');
+          _handleReceivedData(data);
+          break;
+          
+        case 'onServerError':
+          final error = call.arguments as String;
+          print('Erreur serveur natif: $error');
+          _isServerRunning = false;
+          _isServerMode = false;
+          _connectionStateController.add(false);
+          break;
+      }
+    });
+  }
+  
+  /// Traite les données reçues (serveur ou client)
+  void _handleReceivedData(String data) {
+    _receiveBuffer.write(data);
+    final lines = _receiveBuffer.toString().split('\n');
+    
+    // Traiter toutes les lignes complètes (sauf la dernière qui peut être incomplète)
+    for (int i = 0; i < lines.length - 1; i++) {
+      final line = lines[i].trim();
+      if (line.isNotEmpty) {
+        print('Message reçu: $line');
+        _messagesController.add(ChatMessage(
+          text: line,
+          isLocal: false,
+        ));
+      }
+    }
+    
+    // Garder la dernière ligne incomplète dans le buffer
+    _receiveBuffer.clear();
+    _receiveBuffer.write(lines.last);
+  }
+
+  /// Démarre le serveur RFCOMM natif
   Future<bool> startServer() async {
     if (_isServerRunning) {
       return false;
@@ -146,20 +262,21 @@ class BtSppService {
 
     try {
       await disconnect();
+      
+      // Configurer les callbacks
+      _setupNativeServerCallbacks();
 
-      _isServerRunning = true;
-
-      // Note: flutter_bluetooth_serial ne supporte pas directement le serveur RFCOMM
-      // On utilise une approche alternative : on écoute les connexions via le binding natif
-      // Pour une vraie implémentation serveur, il faudrait un MethodChannel personnalisé
+      // Démarrer le serveur RFCOMM natif via MethodChannel
+      final result = await _nativeChannel.invokeMethod('startRfcommServer');
       
-      // Alternative : on utilise la fonctionnalité de découvrabilité
-      // et on attend qu'un client se connecte via l'API standard
-      
-      print('Mode serveur: En attente de connexion...');
-      print('IMPORTANT: Le client doit initier la connexion vers cet appareil');
-      
-      return true;
+      if (result == true) {
+        _isServerRunning = true;
+        print('Serveur RFCOMM natif démarré avec succès');
+        return true;
+      } else {
+        print('Échec du démarrage du serveur RFCOMM natif');
+        return false;
+      }
     } catch (e) {
       print('Erreur startServer: $e');
       _isServerRunning = false;
@@ -170,6 +287,15 @@ class BtSppService {
   /// Arrête le serveur
   Future<void> stopServer() async {
     _isServerRunning = false;
+    _isServerMode = false;
+    
+    try {
+      // Arrêter le serveur RFCOMM natif
+      await _nativeChannel.invokeMethod('stopRfcommServer');
+    } catch (e) {
+      print('Erreur lors de l\'arrêt du serveur: $e');
+    }
+    
     await _serverSubscription?.cancel();
     _serverSubscription = null;
     await disconnect();
@@ -230,6 +356,30 @@ class BtSppService {
 
   /// Envoie un message texte
   Future<bool> sendText(String text) async {
+    // Si on est en mode serveur natif, utiliser le MethodChannel
+    if (_isServerMode) {
+      try {
+        final message = '$text\n';
+        final result = await _nativeChannel.invokeMethod('sendDataViaServer', {
+          'data': message,
+        });
+        
+        if (result == true) {
+          // Ajoute le message envoyé au stream
+          _messagesController.add(ChatMessage(
+            text: text,
+            isLocal: true,
+          ));
+          return true;
+        }
+        return false;
+      } catch (e) {
+        print('Erreur sendText (serveur): $e');
+        return false;
+      }
+    }
+    
+    // Mode client: utiliser BluetoothConnection
     if (_connection == null || !_connection!.isConnected) {
       print('Pas de connexion active');
       return false;
@@ -263,7 +413,8 @@ class BtSppService {
       await _connection!.close();
       _connection = null;
     }
-
+    
+    _isServerMode = false;
     _connectionStateController.add(false);
     _receiveBuffer.clear();
   }

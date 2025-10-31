@@ -30,19 +30,24 @@ class _ServerPageState extends ConsumerState<ServerPage> {
     if (success) {
       setState(() {
         _isServerRunning = true;
-        _statusMessage = 'Serveur actif - En attente de connexion...';
+        _statusMessage = 'Serveur RFCOMM actif - En attente de connexion...';
       });
 
-      // Écouter l'état de connexion
-      btService.isConnected.listen((connected) {
-        if (connected && mounted) {
+      // Écouter les connexions de clients via le serveur natif
+      btService.serverClientConnected.listen((clientInfo) {
+        if (mounted) {
+          final deviceName = clientInfo['name'] ?? 'Client';
+          final deviceAddress = clientInfo['address'] ?? 'N/A';
+          
+          print('Navigation vers chat avec client: $deviceName ($deviceAddress)');
+          
           // Un client s'est connecté, naviguer vers le chat
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(
-              builder: (_) => const ChatPage(
-                deviceName: 'Client',
-                deviceAddress: 'N/A',
+              builder: (_) => ChatPage(
+                deviceName: deviceName,
+                deviceAddress: deviceAddress,
               ),
             ),
           );
@@ -52,10 +57,10 @@ class _ServerPageState extends ConsumerState<ServerPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'IMPORTANT: Le client doit initier la connexion.\n'
-            'Rendez cet appareil visible puis demandez au client de se connecter.',
+            'Serveur RFCOMM démarré!\n'
+            'Les clients peuvent maintenant se connecter à cet appareil.',
           ),
-          duration: Duration(seconds: 5),
+          duration: Duration(seconds: 4),
         ),
       );
     } else {

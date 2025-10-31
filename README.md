@@ -135,19 +135,21 @@ dependencies:
   permission_handler: ^11.3.1       # Permissions Android
 ```
 
-## 🔧 Limitations techniques
+## 🔧 Implémentation technique
 
-### Mode Serveur
+### Mode Serveur RFCOMM Natif
 
-Le plugin `flutter_bluetooth_serial` a des **limitations pour le mode serveur RFCOMM** :
-- L'API ne fournit pas de `BluetoothServerSocket` direct
-- **Solution actuelle** : Le "serveur" rend l'appareil visible et attend qu'un client initie la connexion via l'API standard
-- **Pour un vrai serveur RFCOMM** : Implémenter un `MethodChannel` natif Android (code Java/Kotlin)
+L'application utilise un **serveur RFCOMM natif Android** via MethodChannel :
+- ✅ **BluetoothServerSocket natif** : Vrai serveur RFCOMM qui écoute les connexions entrantes
+- ✅ **UUID SPP standard** : `00001101-0000-1000-8000-00805F9B34FB`
+- ✅ **Callbacks Flutter** : Le serveur notifie Flutter quand un client se connecte
+- ✅ **Connexion automatique** : Après détection du client, l'app établit la connexion bidirectionnelle
 
-### Découvrabilité
+### Architecture hybride
 
-- La durée de visibilité est gérée par le système Android (généralement 120 secondes)
-- Certains appareils peuvent demander confirmation à l'utilisateur
+- **Mode Client** : Utilise `flutter_bluetooth_serial` pour scanner et se connecter
+- **Mode Serveur** : Utilise le code Kotlin natif (`BluetoothServerHelper.kt`) via MethodChannel
+- **Communication** : Les deux modes utilisent `BluetoothConnection` pour échanger des messages
 
 ## 📝 Permissions Android
 
